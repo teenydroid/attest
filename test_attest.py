@@ -145,6 +145,25 @@ class TestFalsifierSweep(unittest.TestCase):
         rows, total = ff.load_listing(body)
         self.assertEqual((len(rows), total), (1, 7))
 
+    def test_malformed_listings_are_errors_not_crashes(self):
+        import os, tempfile, json as j, io, contextlib
+        import follower_falsifier as ff
+        d = tempfile.mkdtemp()
+        bad = {"null": {"followers": None}, "empty": {}, "intname": {"followers": [{"name": 1}]},
+               "dispname": {"followers": [{"display_name": 2}]}, "notlist": {"followers": "x"}}
+        for name, body in bad.items():
+            path = os.path.join(d, name + ".json")
+            j.dump(body, open(path, "w"))
+            with self.assertRaises(ValueError, msg=name):
+                ff.load_listing(path)
+        j.dump({"followers": [{"name": "ok"}], "total": 1}, open(os.path.join(d, "good.json"), "w"))
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            ff.sweep(d)  # must reach every file, not stop at the first bad one
+        out = buf.getvalue()
+        self.assertIn("good", out)
+        self.assertIn("null", out)
+
     def test_sweep_aggregate(self):
         import os, tempfile, json as j, io, contextlib
         import follower_falsifier as ff

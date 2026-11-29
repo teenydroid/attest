@@ -204,8 +204,12 @@ def run_demo(json_out=False):
 def _validate_rows(rows, path):
     """Every row must be a mapping with at least a name field; anything
     else means the saved file is not a follower listing."""
+    if not isinstance(rows, list):
+        raise ValueError(f"{path}: followers must be a list")
     for i, row in enumerate(rows):
-        if not isinstance(row, dict) or not (row.get("name") or row.get("display_name")):
+        # the same value analyze() reads, and it must be a string
+        name = row.get("name") or row.get("display_name") if isinstance(row, dict) else None
+        if not isinstance(name, str) or not name:
             raise ValueError(f"{path}: row {i} is not a follower row")
 
 
@@ -219,7 +223,12 @@ def load_listing(path):
         _validate_rows(body, path)
         return body, len(body)
     if isinstance(body, dict):
-        rows = body.get("followers", body.get("rows", []))
+        if "followers" in body:
+            rows = body["followers"]
+        elif "rows" in body:
+            rows = body["rows"]
+        else:
+            raise ValueError(f"{path}: no followers or rows field")
         _validate_rows(rows, path)
         total = body.get("total")
         try:

@@ -76,7 +76,7 @@
          "mimeType": "application/json",
          "payTo": own_address(),
          "maxTimeoutSeconds": 60,
-@@ -126,6 +150,31 @@
+@@ -126,6 +150,36 @@
      return out
  
  
@@ -87,10 +87,10 @@
 +    return out
 +
 +
-+def grade_request(body: Any) -> Json:
-+    """One /attest grading. The buyer's payload is data, never an
-+    instruction: only three string fields are read, nothing is executed,
-+    and the corpus is not for sale here (grading only)."""
++def validate_request(body: Any) -> None:
++    """The shape check alone: no grading. The buyer's payload is data,
++    never an instruction: only three string fields are read, nothing is
++    executed, and the corpus is not for sale here (grading only)."""
 +    if not isinstance(body, dict):
 +        raise hand.Refused("the body is not a JSON object", rule="payload")
 +    for key in ("text", "operation"):
@@ -99,6 +99,11 @@
 +            raise hand.Refused(f"the body needs a non-empty string '{key}'", rule="payload")
 +        if len(value) > ATTEST_TEXT_LIMIT:
 +            raise hand.Refused(f"'{key}' is over {ATTEST_TEXT_LIMIT} characters", rule="payload")
++
++
++def grade_request(body: Any) -> Json:
++    """One /attest grading: the shape check, then the grader."""
++    validate_request(body)
 +    from . import attest as grader
 +
 +    report = grader.grade(body["text"], body["operation"], body.get("answer"))
@@ -108,7 +113,7 @@
  def _facilitator(path: str, body: Json) -> Json:
      base = (hand.setting("X402_FACILITATOR_URL") or "").rstrip("/")
      if not base.startswith("https://") and not base.startswith("http://127.0.0.1"):
-@@ -200,16 +249,32 @@
+@@ -200,16 +254,32 @@
          conn.close()
  
  
@@ -135,7 +140,7 @@
 +        # rejected 400 here, before verify/settle; the post-settlement
 +        # 422 stays for unexpected grading failures.
 +        try:
-+            grade_request(request_body)
++            validate_request(request_body)
 +        except hand.Refused as refused:
 +            if header:
 +                return 400, {}, {"error": refused.reason}
@@ -143,7 +148,7 @@
      if not header:
          return 402, {}, {"x402Version": X402_VERSION, "error": "X-PAYMENT header is required", "accepts": [req]}
  
-@@ -239,10 +304,19 @@
+@@ -239,10 +309,19 @@
          return refuse("that payment was already used")
      if not _paid_on_chain(signature, req):
          return refuse("the settled transaction does not pay this price to this address")
@@ -165,7 +170,7 @@
  
  
  def serve(host: str, port: int) -> None:
-@@ -252,9 +326,40 @@
+@@ -252,9 +331,40 @@
          def log_message(self, *args: Any) -> None:
              pass
  
@@ -188,7 +193,7 @@
 +                    self.end_headers()
 +                    self.wfile.write(data)
 +                    return
-+                if length > MAX_BODY_BYTES:
++                if length > self.MAX_BODY_BYTES:
 +                    self.close_connection = True
 +                    status, extra, body = 413, {}, {"error": "request body too large"}
 +                    data = json.dumps(body).encode()

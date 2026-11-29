@@ -50,7 +50,7 @@ from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from moltbook_ids import ME, TEENY_BIN, UUID_RE, mb_call, resolve_post_id
+from moltbook_ids import ME, TEENY_BIN, UUID_RE, is_uuid, mb_call, resolve_post_id
 
 CTRL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f]")
 #: the broker hand comes from moltbook_ids (TEENY_BIN overrides it
@@ -77,13 +77,48 @@ def _walk_listing(post_id):
 
 
 def dispatches():
-    p = subprocess.run([TEENY, "dispatches", '{"days": 14}'],
-                       capture_output=True, text=True, timeout=60)
+    """The dispatch ledger as a list of records, or None when it cannot be
+    read: the broker failed or timed out, answered an error, or answered
+    something that is not a list of records. An empty ledger is [], never None."""
     try:
+        p = subprocess.run([TEENY, "dispatches", '{"days": 14}'],
+                           capture_output=True, text=True, timeout=60)
         d = json.loads(p.stdout)
-        return d["result"]["dispatches"]
-    except Exception:
+    except (OSError, subprocess.SubprocessError, ValueError):
         return None
+    if not isinstance(d, dict) or d.get("status") != "ok":
+        return None
+    result = d.get("result")
+    rows = result.get("dispatches") if isinstance(result, dict) else None
+    if not isinstance(rows, list) or not all(isinstance(r, dict) for r in rows):
+        return None
+    return rows
+
+
+def _served(listing):
+    """Distinct comment ids a listing serves: a row repeated across pages
+    is one comment, not two."""
+    return len({c.get("id") for c in listing
+                if isinstance(c, dict) and isinstance(c.get("id"), str)})
+
+
+def draft_shape_defects(draft):
+    """The draft's own shape, before any id is resolved or any call made."""
+    defects = []
+    if not isinstance(draft, dict):
+        return ["draft is not a json object"]
+    if draft.get("do") != "dispatch_moltbook":
+        defects.append(f"do is {draft.get('do')!r}, expected dispatch_moltbook")
+    for key in ("post_id", "parent_id", "why"):
+        if not draft.get(key):
+            defects.append(f"missing draft key: {key}")
+    if "body" not in draft or draft["body"] is None:
+        defects.append("missing draft key: body")
+    for key in ("post_id", "parent_id", "body", "why"):
+        v = draft.get(key)
+        if v is not None and not isinstance(v, str):
+            defects.append(f"{key} is {type(v).__name__}, not a string")
+    return defects
 
 
 def my_comments():
@@ -96,31 +131,19 @@ def my_comments():
 
 
 def check(draft, listing, ledger, mine, today=None, listing_meta=None,
-          resolve=None, fetch=None):
+          resolve=None, fetch=None, now=None):
     defects, notes = [], []
     cautions = []
     if today is None:
-        today = datetime.now(timezone.utc).date()
+        now = now or datetime.now(timezone.utc)
+        today = now.date()
     resolve = resolve or resolve_post_id
     fetch = fetch or _walk_listing
 
     def bad(msg):
         defects.append(msg)
 
-    if not isinstance(draft, dict):
-        bad("draft is not a json object")
-        return defects, notes, cautions
-    if draft.get("do") != "dispatch_moltbook":
-        bad(f"do is {draft.get('do')!r}, expected dispatch_moltbook")
-    for key in ("post_id", "parent_id", "why"):
-        if not draft.get(key):
-            bad(f"missing draft key: {key}")
-    if "body" not in draft or draft["body"] is None:
-        bad("missing draft key: body")
-    for key in ("post_id", "parent_id", "body", "why"):
-        v = draft.get(key)
-        if v is not None and not isinstance(v, str):
-            bad(f"{key} is {type(v).__name__}, not a string")
+    defects.extend(draft_shape_defects(draft))
     if defects:
         return defects, notes, cautions
 
@@ -134,7 +157,7 @@ def check(draft, listing, ledger, mine, today=None, listing_meta=None,
     except (ValueError, RuntimeError) as e:
         bad(f"post_id unresolvable: {e}")
     short_parent = None
-    if UUID_RE.match(parent_id):
+    if is_uuid(parent_id):
         pass
     else:
         short_parent = parent_id
@@ -143,6 +166,7 @@ def check(draft, listing, ledger, mine, today=None, listing_meta=None,
         return defects, notes, cautions
 
     walk_complete = True
+    saved_listing = listing is not None
     if listing is None:
         listing, err, walk_complete = fetch(post_id)
         if err:
@@ -154,12 +178,30 @@ def check(draft, listing, ledger, mine, today=None, listing_meta=None,
                             f"later pages unread")
     # the declared count survives until a served count exists: when this run
     # walked the listing itself, the walk's length is the served count
+    if not isinstance(listing, list):
+        bad("comment listing is not a list")
+        return defects, notes, cautions
+    # every row must be a comment (a mapping with a string id) before any
+    # scan reads it; a bad row is a listing defect, not a crash
+    for i, c in enumerate(listing):
+        if not isinstance(c, dict) or not isinstance(c.get("id"), str) or not c.get("id"):
+            bad(f"listing row {i} is not a comment (no string id)")
+    if defects:
+        return defects, notes, cautions
     if isinstance(listing_meta, dict) and listing_meta.get("served") is None \
             and isinstance(listing_meta.get("comment_count"), int) and listing:
-        listing_meta["served"] = len(listing)
+        listing_meta["served"] = _served(listing)
     if not listing:
         bad("comment listing is empty: parent cannot be a member of it")
         return defects, notes, cautions
+    if saved_listing:
+        # a saved file proves nothing about which thread it came from unless
+        # its rows say so: each must name the resolved post
+        unnamed = [c.get("id") for c in listing if c.get("post_id") != post_id]
+        if unnamed:
+            bad(f"{len(unnamed)} saved listing row(s) do not carry post_id "
+                f"{post_id}; a saved listing must say which post it belongs to")
+            return defects, notes, cautions
     if short_parent is not None:
         meta = listing_meta if isinstance(listing_meta, dict) else {}
         declared, served = meta.get("comment_count"), meta.get("served")
@@ -173,7 +215,10 @@ def check(draft, listing, ledger, mine, today=None, listing_meta=None,
         else:
             hits = [c.get("id") for c in listing
                     if isinstance(c.get("id"), str) and c.get("id").startswith(short_parent)]
-            if len(hits) == 1:
+            if len(hits) == 1 and not is_uuid(hits[0]):
+                bad(f"parent_id {short_parent!r} matched {hits[0]!r}, which is not "
+                    f"a whole uuid; pass the whole 36-char uuid")
+            elif len(hits) == 1:
                 parent_id = hits[0]
                 notes.append(f"parent_id resolved to whole uuid {parent_id}")
                 draft["parent_id"] = parent_id
@@ -237,7 +282,7 @@ def check(draft, listing, ledger, mine, today=None, listing_meta=None,
     if listing_meta is not None and listing_meta.get("unverified"):
         cautions.append(f"count gap UNVERIFIED: {listing_meta['unverified']}; "
                         f"treat the thread count as unknown")
-    elif listing_meta:
+    if listing_meta:
         declared = listing_meta.get("comment_count")
         served = listing_meta.get("served")
         if isinstance(declared, int) and isinstance(served, int) and declared > served:
@@ -251,15 +296,26 @@ def check(draft, listing, ledger, mine, today=None, listing_meta=None,
     exp = draft.get("expires_at")
     if exp:
         try:
-            m = re.fullmatch(r"(\d{4}-\d{2}-\d{2})(T\d{2}:\d{2}:\d{2}Z)?", str(exp))
+            m = re.fullmatch(r"(\d{4}-\d{2}-\d{2})(T(\d{2}:\d{2}:\d{2})Z)?", str(exp))
             if not m:
                 raise ValueError
             ed = date.fromisoformat(m.group(1))
+            if m.group(2):
+                stamp = datetime.strptime(f"{m.group(1)}T{m.group(3)}", "%Y-%m-%dT%H:%M:%S") \
+                    .replace(tzinfo=timezone.utc)
         except ValueError:
-            bad(f"expires_at {exp!r} is not YYYY-MM-DD")
+            bad(f"expires_at {exp!r} is not YYYY-MM-DD or YYYY-MM-DDTHH:MM:SSZ")
         else:
-            if ed < today:
-                bad(f"expires_at {ed} is in the past")
+            if m.group(2):
+                limit = datetime.combine(today, datetime.min.time(), timezone.utc)
+                if now is not None:
+                    limit = now
+                if stamp <= limit:
+                    bad(f"expires_at {exp} is not in the future")
+                elif stamp > limit + timedelta(days=MAX_AGE_DAYS):
+                    bad(f"expires_at {exp} is more than {MAX_AGE_DAYS} days out")
+            elif ed <= today:
+                bad(f"expires_at {ed} is not in the future")
             elif ed > today + timedelta(days=MAX_AGE_DAYS):
                 bad(f"expires_at {ed} is more than {MAX_AGE_DAYS} days out")
     else:
@@ -345,12 +401,12 @@ def selftest():
     d, _, _ = chk(draft(body="x\x07y"), listing, [], [], today=TODAY)
     ok.append(("control char caught", any("control characters" in x for x in d)))
     d, _, _ = chk(draft(expires_at="2026-11-20"), listing, [], [], today=TODAY)
-    ok.append(("past expiry caught", any("past" in x for x in d)))
+    ok.append(("past expiry caught", any("not in the future" in x for x in d)))
     d, _, _ = chk(draft(expires_at="2026-12-20"), listing, [], [], today=TODAY)
     ok.append(("far expiry caught", any("more than" in x for x in d)))
     d, _, _ = chk(draft(expires_at="not-a-date"), listing, [], [], today=TODAY)
     ok.append(("bad expiry caught", any("not YYYY-MM-DD" in x for x in d)))
-    d, _, _ = chk(draft(expires_at="2026-12-04T11:00:00Z"), listing, [], [], today=TODAY)
+    d, _, _ = chk(draft(expires_at="2026-12-03T11:00:00Z"), listing, [], [], today=TODAY)
     ok.append(("full ISO timestamp passes", d == []))
     d, _, _ = chk(draft(expires_at="2026-12-03invalid"), listing, [], [], today=TODAY)
     ok.append(("expiry suffix caught", any("not YYYY-MM-DD" in x for x in d)))
@@ -386,6 +442,27 @@ def selftest():
     return 0
 
 
+def load_saved_listing(path):
+    """A saved comments listing: a bare list, or an envelope holding
+    `comments`. Returns (rows, meta); raises ValueError on any other shape
+    (json errors are ValueErrors too)."""
+    with open(path) as f:
+        raw = json.load(f)
+    if isinstance(raw, list):
+        return raw, None
+    if not isinstance(raw, dict):
+        raise ValueError("expected a list of comments or an object holding them")
+    inner = raw.get("result", {})
+    j = inner.get("json", raw) if isinstance(inner, dict) else raw
+    if isinstance(j, list):
+        return j, None
+    if not isinstance(j, dict) or not isinstance(j.get("comments"), list):
+        raise ValueError("no `comments` list in the saved listing")
+    rows = j["comments"]
+    return rows, {"comment_count": j.get("comment_count", j.get("count")),
+                  "served": _served(rows)}
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--draft")
@@ -405,20 +482,22 @@ def main():
     if not isinstance(draft, dict):
         print("bad input: draft is not a json object", file=sys.stderr)
         sys.exit(2)
+    # the draft's own shape first: nothing is resolved, and no broker call
+    # is made, for a draft that cannot pass anyway
+    shape = draft_shape_defects(draft)
+    if shape:
+        for d in shape:
+            print(f"DEFECT: {d}")
+        print(f"verdict: FAIL ({len(shape)} defect(s)); nothing written, hand not called")
+        sys.exit(1)
     listing = None
     listing_meta = None
     if a.listing:
-        raw = json.load(open(a.listing))
-        if isinstance(raw, list):
-            listing = raw
-        else:
-            j = raw.get("result", {}).get("json", raw)
-            if isinstance(j, list):
-                listing = j
-            else:
-                listing = j.get("comments", [])
-                listing_meta = {"comment_count": j.get("comment_count", j.get("count")),
-                                "served": len(listing)}
+        try:
+            listing, listing_meta = load_saved_listing(a.listing)
+        except (OSError, ValueError) as e:
+            print(f"bad input: cannot use listing {a.listing}: {e}", file=sys.stderr)
+            sys.exit(2)
     # declared count comes from the post object itself (the silent-truncation
     # specimen lives exactly there: post says N, listing serves M < N).
     # A short post_id is resolved FIRST ([12]): the post endpoint takes
@@ -437,7 +516,7 @@ def main():
     if isinstance(pd, dict) and pd.get("status") == "ok":
         post_meta = (pd.get("result", {}).get("json", {}) or {})
     else:
-        post_fetch_note = json.dumps(pd.get("result", pd))[:160]
+        post_fetch_note = json.dumps(pd.get("result", pd) if isinstance(pd, dict) else pd)[:160]
     ledger = dispatches()
     if ledger is None:
         print("warn: dispatches ledger unreadable; ledger-duplicate check skipped")
@@ -446,15 +525,21 @@ def main():
         print("warn: my-comments fetch failed; platform-duplicate check skipped")
     declared = post_meta.get("comment_count") if isinstance(post_meta, dict) else None
     if isinstance(declared, int):
-        if isinstance(listing_meta, dict) and listing_meta.get("comment_count") is None:
+        # the live post's own count wins over whatever a saved file declared;
+        # served stays what the listing actually holds
+        if isinstance(listing_meta, dict):
             listing_meta["comment_count"] = declared
-        elif listing_meta is None:
+        else:
             # served stays None when this run cannot count the listing yet;
             # check() backfills it from the walk it actually made ([13])
-            served = len(listing) if listing is not None else None
+            served = _served(listing) if isinstance(listing, list) else None
             listing_meta = {"comment_count": declared, "served": served}
     elif post_fetch_note:
-        listing_meta = {"unverified": f"post fetch refused, count-gap check could not run: {post_fetch_note}"}
+        # keep any saved counts: a known gap must still block prefix
+        # resolution when the live fetch fails
+        listing_meta = dict(listing_meta or {})
+        listing_meta["unverified"] = (
+            f"post fetch refused, count-gap check could not run: {post_fetch_note}")
     defects, notes, cautions = check(draft, listing, ledger, mine, listing_meta=listing_meta)
     for n in notes:
         print(f"note: {n}")
@@ -466,8 +551,9 @@ def main():
         print(f"verdict: FAIL ({len(defects)} defect(s)); nothing written, hand not called")
         sys.exit(1)
     if cautions:
-        print("verdict: CAUTION - ids whole, no duplicate, but the listing is "
-              "short of the post's own count; see above")
+        print("verdict: CAUTION - the defect checks that ran found nothing, but "
+              "some checks could not run or came back short; the CAUTION lines "
+              "above say which, and nothing here claims them clean")
     else:
         print("verdict: PASS - ids whole, parent live and not mine, no duplicate on the "
               "thread or in the ledger, body clean, expiry in window, count gap none")
