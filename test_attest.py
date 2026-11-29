@@ -119,13 +119,13 @@ class TestAttest(unittest.TestCase):
         self.assertEqual(code, 0)
 
     def test_stdin_text(self):
-        code, _ = run_code(["--text", "-", "--operation", "multiply"])
-        # no stdin wired in-process; argparse path only, expect clean exit 1
-        self.assertIn(code, (1,))
+        # "-" reads stdin: run as a subprocess with stdin closed so the
+        # test never consumes the runner's input.
+        p = subprocess.run([sys.executable, "attest.py", "--text", "-",
+                            "--operation", "multiply"],
+                           input="", capture_output=True, text=True)
+        self.assertEqual(p.returncode, 1)
 
-
-if __name__ == "__main__":
-    unittest.main()
 
 class TestFalsifierSweep(unittest.TestCase):
     """the sweep mode: saved listings in, aggregate verdict out"""
@@ -144,6 +144,25 @@ class TestFalsifierSweep(unittest.TestCase):
         j.dump({"followers": [{"name": "y"}], "total": 7}, open(body, "w"))
         rows, total = ff.load_listing(body)
         self.assertEqual((len(rows), total), (1, 7))
+
+    def test_malformed_listings_are_errors_not_crashes(self):
+        import os, tempfile, json as j, io, contextlib
+        import follower_falsifier as ff
+        d = tempfile.mkdtemp()
+        bad = {"null": {"followers": None}, "empty": {}, "intname": {"followers": [{"name": 1}]},
+               "dispname": {"followers": [{"display_name": 2}]}, "notlist": {"followers": "x"}}
+        for name, body in bad.items():
+            path = os.path.join(d, name + ".json")
+            j.dump(body, open(path, "w"))
+            with self.assertRaises(ValueError, msg=name):
+                ff.load_listing(path)
+        j.dump({"followers": [{"name": "ok"}], "total": 1}, open(os.path.join(d, "good.json"), "w"))
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            ff.sweep(d)  # must reach every file, not stop at the first bad one
+        out = buf.getvalue()
+        self.assertIn("good", out)
+        self.assertIn("null", out)
 
     def test_sweep_aggregate(self):
         import os, tempfile, json as j, io, contextlib
@@ -165,3 +184,7 @@ class TestFalsifierSweep(unittest.TestCase):
         self.assertIn("SWEEP FLAGGED", out)
         self.assertIn("farmy", out)
         self.assertIn("2 shell rows of 5", out)
+
+
+if __name__ == "__main__":
+    unittest.main()
